@@ -1,0 +1,282 @@
+name: Build OpenWrt for Xiaomi Mi WiFi 3C
+
+on:
+  workflow_dispatch:
+    inputs:
+      openwrt_release:
+        description: "OpenWrt release version or 'latest'"
+        default: latest
+        type: string
+      packages:
+        description: "Space-separated packages (prefix with '-' to exclude)"
+        default: "luci luci-app-sqm"
+        type: string
+      enforce_oem_size_limit:
+        description: "Fail if image >= 7,733,248 bytes (needed for first flash from stock)"
+        default: true
+        type: boolean
+      publish_release:
+        description: "Create or update the GitHub Release"
+        default: true
+        type: boolean
+      update_readme:
+        description: "Update README.md (only when publishing)"
+        default: true
+        type: boolean
+  schedule:
+    - cron: "0 3 * * *"
+
+concurrency:
+  group: build-openwrt-mi3c
+
+permissions:
+  contents: read
+
+env:
+  GH_REPO: ${{ github.repository }}
+  BOARD: ramips
+  SUBTARGET: mt76x8
+  PROFILE: xiaomi_miwifi-3c
+  MAX_IMAGE_BYTES: "7733248"
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.resolve.outputs.release }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      base_url: ${{ steps.resolve.outputs.base_url }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: Resolve upstream release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.openwrt_release || 'latest' }}
+        run: |
+          if [[ "$RELEASE" == latest ]]; then
+            RELEASE=$(curl -fsSL --retry 3 https://downloads.openwrt.org/.versions.json | jq -er .stable_version)
+          fi
+          TAG="openwrt-${RELEASE}-mi3c"
+          BASE_URL="https://downloads.openwrt.org/releases/${RELEASE}/targets/${BOARD}/${SUBTARGET}"
+
+          SHOULD_BUILD=true
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              SHOULD_BUILD=false
+              echo "Release ${TAG} already exists; skipping build."
+            elif ! curl -fsIL --max-time 20 \
+              "${BASE_URL}/openwrt-imagebuilder-${RELEASE}-${BOARD}-${SUBTARGET}.Linux-x86_64.tar.zst" >/dev/null; then
+              SHOULD_BUILD=false
+              echo "ImageBuilder ${RELEASE} is not available yet; skipping build."
+            fi
+          fi
+
+          printf '%s\n' "release=$RELEASE" "tag=$TAG" "base_url=$BASE_URL" "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      RELEASE: ${{ needs.check.outputs.release }}
+      TAG: ${{ needs.check.outputs.tag }}
+      BASE_URL: ${{ needs.check.outputs.base_url }}
+      RELEASE_TITLE: OpenWrt ${{ needs.check.outputs.release }} - Xiaomi Mi WiFi 3C
+      PACKAGES: ${{ inputs.packages || 'luci luci-app-sqm' }}
+      ENFORCE_SIZE: ${{ github.event_name == 'schedule' || inputs.enforce_oem_size_limit }}
+      PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish_release }}
+      UPDATE_README: ${{ github.event_name == 'schedule' || (inputs.publish_release && inputs.update_readme) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ImageBuilder dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential file gawk gettext libncurses-dev perl python3 rsync unzip zlib1g-dev zstd
+
+      - name: Cache ImageBuilder archive
+        uses: actions/cache@v4
+        with:
+          path: work/download
+          key: openwrt-ib-${{ env.RELEASE }}-${{ env.BOARD }}-${{ env.SUBTARGET }}-v2
+
+      - name: Download and verify ImageBuilder
+        run: |
+          IB_NAME="openwrt-imagebuilder-${RELEASE}-${BOARD}-${SUBTARGET}.Linux-x86_64"
+          ARCHIVE="${IB_NAME}.tar.zst"
+          mkdir -p work/download
+          cd work/download
+
+          if [[ ! -s "$ARCHIVE" || ! -s sha256sums ]]; then
+            for file in sha256sums "$ARCHIVE"; do
+              curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 -o "$file" "${BASE_URL}/${file}"
+            done
+          fi
+
+          awk -v f="$ARCHIVE" '$2 == f || $2 == "*" f' sha256sums | sha256sum --check -
+          tar --zstd -xf "$ARCHIVE" -C ..
+          echo "IB_DIR=${GITHUB_WORKSPACE}/work/${IB_NAME}" >> "$GITHUB_ENV"
+
+      - name: Prepare overlay and package manifest
+        run: |
+          mkdir -p dist "$IB_DIR/files"
+          if [[ -d files ]]; then cp -a files/. "$IB_DIR/files/"; fi
+          cd "$IB_DIR"
+
+          # Default Wi-Fi setup, unless the repository provides its own.
+          if [[ ! -f files/etc/board.d/06_wifi_defaults ]]; then
+            mkdir -p files/etc/board.d
+            cat > files/etc/board.d/06_wifi_defaults << 'EOF'
+          . /lib/functions/uci-defaults.sh
+
+          board_config_update
+
+          # Keep any country supplied by U-Boot env; otherwise use the world regulatory domain.
+          [ -f /var/run/uboot-env/owrt_country ] || ucidef_set_country "00"
+
+          # Preserve SSID/key supplied by U-Boot env if present.
+          if [ -f /var/run/uboot-env/owrt_ssid ] &&
+             [ -f /var/run/uboot-env/owrt_wifi_key ]; then
+              board_config_flush
+              exit 0
+          fi
+
+          # Enable 2.4 GHz radio by default with an open network for initial setup.
+          ucidef_set_wireless all "OpenWrt" "none"
+          board_config_flush
+          exit 0
+          EOF
+          fi
+
+          make info > ../info.txt
+          grep -Fq "${PROFILE}:" ../info.txt || { echo "::error::Profile ${PROFILE} not found."; exit 1; }
+          make manifest PROFILE="$PROFILE" PACKAGES="$PACKAGES" > "$GITHUB_WORKSPACE/dist/packages-manifest.txt"
+
+      - name: Build firmware
+        run: |
+          make -C "$IB_DIR" image PROFILE="$PROFILE" PACKAGES="$PACKAGES" FILES=files
+
+          mapfile -t IMAGES < <(find "$IB_DIR/bin/targets/${BOARD}/${SUBTARGET}" -maxdepth 1 -type f \
+            -name "*${PROFILE}*squashfs-sysupgrade.bin")
+          if (( ${#IMAGES[@]} != 1 )); then
+            echo "::error::Expected one sysupgrade image; found ${#IMAGES[@]}."
+            exit 1
+          fi
+
+          SIZE=$(stat -c %s "${IMAGES[0]}")
+          if [[ "$ENFORCE_SIZE" == true ]] && (( SIZE >= MAX_IMAGE_BYTES )); then
+            echo "::error::Image is ${SIZE} bytes; OEM limit is ${MAX_IMAGE_BYTES} bytes."
+            exit 1
+          fi
+
+          cp "${IMAGES[0]}" dist/
+          (cd dist && sha256sum -- *.bin > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.TAG }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write release notes
+        run: |
+          read -r SHA256 IMAGE < dist/SHA256SUMS
+          SIZE=$(stat -c %s "dist/${IMAGE}")
+          MIB=$(awk -v s="$SIZE" 'BEGIN { printf "%.2f", s / 1048576 }')
+          PCT=$(awk -v s="$SIZE" -v m="$MAX_IMAGE_BYTES" 'BEGIN { printf "%.1f", s / m * 100 }')
+
+          # Shared by the release notes, README and job summary.
+          cat > work/info.md << EOF
+          | Field | Value |
+          | --- | --- |
+          | OpenWrt release | [\`${RELEASE}\`](https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}) |
+          | Image | \`${IMAGE}\` |
+          | Size | ${SIZE} bytes (${MIB} MiB) |
+          | OEM limit headroom | $(( MAX_IMAGE_BYTES - SIZE )) bytes (${PCT}% of ${MAX_IMAGE_BYTES} used) |
+          | Custom packages | \`${PACKAGES}\` ($(wc -l < dist/packages-manifest.txt) total) |
+          | SHA-256 | \`${SHA256}\` |
+          | Built | $(date -u '+%Y-%m-%d %H:%M UTC') |
+          EOF
+
+          {
+            echo "Custom ImageBuilder build for **Xiaomi Mi WiFi 3C** (\`${BOARD}/${SUBTARGET}\`, profile \`${PROFILE}\`)."
+            echo
+            cat work/info.md
+            echo
+            echo "Verify the image against \`SHA256SUMS\` before flashing."
+          } > work/notes.md
+
+          cat work/info.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GitHub Release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "$RELEASE_TITLE" --notes-file work/notes.md
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" \
+              --title "$RELEASE_TITLE" --notes-file work/notes.md
+          fi
+
+      - name: Update README.md
+        if: env.UPDATE_README == 'true'
+        run: |
+          python3 - << 'PY'
+          from pathlib import Path
+
+          start, end = "<!-- BUILD_INFO_START -->", "<!-- BUILD_INFO_END -->"
+          readme = Path("README.md")
+          text = readme.read_text(encoding="utf-8") if readme.exists() else "# OpenWrt for Xiaomi Mi WiFi 3C\n"
+          info = Path("work/info.md").read_text(encoding="utf-8")
+          block = f"{start}\n{info}{end}"
+
+          if start in text and end in text:
+              text = text.split(start, 1)[0] + block + text.split(end, 1)[1]
+          else:
+              text = f"{text.rstrip()}\n\n## Latest Build\n{block}\n"
+
+          readme.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Commit README.md
+        if: env.UPDATE_README == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "README.md is already up to date."
+            exit 0
+          fi
+          OWNER_ID=$(gh api "/users/${GITHUB_REPOSITORY_OWNER}" --jq .id)
+          git config user.name "$GITHUB_REPOSITORY_OWNER"
+          git config user.email "${OWNER_ID}+${GITHUB_REPOSITORY_OWNER}@users.noreply.github.com"
+          git commit -m "docs: update README for ${TAG} [skip ci]"
+          git pull --rebase
+          git push
+
+      - name: Update repository description
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::REPO_ADMIN_TOKEN is not set; skipping description update."
+          else
+            gh repo edit "$GH_REPO" --description \
+              "Custom OpenWrt ImageBuilder builds for Xiaomi Mi WiFi 3C. New stable releases are checked daily. Latest build: ${RELEASE}, updated $(date -u '+%Y-%m-%d %H:%M UTC')."
+          fi

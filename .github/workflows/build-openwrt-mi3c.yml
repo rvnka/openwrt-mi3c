@@ -24,7 +24,11 @@ on:
         default: true
         type: boolean
   schedule:
-    - cron: "0 0 * * *"
+    # Same minutes as opencode-termux (0, 10, 20), but every day:
+    # 3 checks in the first 30 minutes of the day. Multiple triggers
+    # cover runs GitHub delays/drops under load; idle checks take
+    # ~10s and skip the build when the release already exists.
+    - cron: "0,10,20 0 * * *"
 
 concurrency:
   group: build-openwrt-mi3c

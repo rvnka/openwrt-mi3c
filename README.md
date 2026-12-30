@@ -18,8 +18,8 @@ GitHub Actions workflow to build optimized, custom official OpenWrt firmware ima
 | Size | 6422801 bytes (6.13 MiB) |
 | OEM limit headroom | 1310447 bytes (83.1% of 7733248 used) |
 | Custom packages | `luci luci-app-sqm` (154 total) |
-| SHA-256 | `588bf3679a6648d2717d405d2b6eda4353953d8bd99e89a8f6ce0df5052be241` |
-| Built | 2026-12-28 16:22 UTC |
+| SHA-256 | `67d5dd92ef119eeb9667b3432626d3da1035f9f0cfb2a3d66244f2e0fedb211c` |
+| Built | 2026-12-30 08:01 UTC |
 
 Download: [`openwrt-25.12.7-ramips-mt76x8-xiaomi_miwifi-3c-squashfs-sysupgrade.bin`](https://github.com/rvnka/openwrt-mi3c/releases/download/openwrt-25.12.7-mi3c/openwrt-25.12.7-ramips-mt76x8-xiaomi_miwifi-3c-squashfs-sysupgrade.bin)
 
